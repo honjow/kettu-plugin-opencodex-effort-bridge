@@ -1,0 +1,58 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "opencodex-effort-bridge",
+  "displayName": "OpenCodex 思考深度桥接",
+  "version": "0.1.0",
+  "description": "本机桥接 OpenCodex 模型接口，自动补齐 DSH 识别的思考深度档位；插件开关即启停。",
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "script": "./sh.kettu/main.js",
+      "api": 1,
+      "kettu": ">=0.1.100",
+      "background": {
+        "start": true
+      },
+      "permissions": [
+        "network.listen",
+        "network.custom",
+        "providers.register",
+        "background"
+      ],
+      "settings": [
+        {
+          "key": "listen_origin",
+          "type": "url",
+          "default": "http://127.0.0.1:10101",
+          "required": true,
+          "title": {
+            "en": "Bridge address (origin)",
+            "zh": "桥接地址（origin）",
+            "zh-CN": "桥接地址（origin）"
+          },
+          "description": {
+            "en": "Fixed port 10101 by default. Open this field in Settings and save it once (or add a trailing / and remove it) so Kettu allows the provider to use this loopback address.",
+            "zh": "默认固定端口 10101。请在设置里点一下保存（或在末尾加 / 再删掉、点别处），Kettu 才会放行供应商访问这个本机地址。",
+            "zh-CN": "默认固定端口 10101。请在设置里点一下保存（或在末尾加 / 再删掉、点别处），Kettu 才会放行供应商访问这个本机地址。"
+          }
+        },
+        {
+          "key": "upstream_url",
+          "type": "url",
+          "default": "http://127.0.0.1:10100/v1",
+          "required": true,
+          "title": {
+            "en": "OpenCodex upstream URL",
+            "zh": "OpenCodex 上游地址",
+            "zh-CN": "OpenCodex 上游地址"
+          },
+          "description": {
+            "en": "Your OpenCodex API base URL. Save it once here (add a trailing / and remove it, then click elsewhere) so the bridge may reach it.",
+            "zh": "OpenCodex 的 API 地址。同样点一下保存（或末尾加 / 再删掉、点别处）授权桥接访问它。",
+            "zh-CN": "OpenCodex 的 API 地址。同样点一下保存（或末尾加 / 再删掉、点别处）授权桥接访问它。"
+          }
+        }
+      ]
+    }
+  }
+}

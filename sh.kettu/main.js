@@ -1,0 +1,374 @@
+// @ts-check
+/// <reference types="@kettuai/plugin-api" />
+
+// OpenCodex 思考深度桥接：
+// 在本机开一个 loopback HTTP 监听器（network.listen），把模型列表里的
+// reasoning_efforts / capabilities.reasoning_effort 翻译成 Kettu 识别的
+// reasoning + reasoning_levels，其余请求（含 SSE 流式对话）原样透传给 OpenCodex。
+// 通过 providers.register 注入一个独立模型供应商，随插件启用而启用、关闭而移除。
+// 沙盒约束：仅 kettu 与标准 JS，无 Node/DOM/import/URL/TextEncoder；监听器必须在顶层注册。
+
+const LISTENER_NAME = 'opencodex-effort-bridge'
+const PROVIDER_LOCAL_ID = 'opencodex'
+const PROVIDER_DISPLAY_NAME = 'OpenCodex（思考深度桥接）'
+const PREFERRED_PORT = 10101
+// DSH deepseek 适配器支持 off/minimal/low/medium/high/xhigh/max（none 由 Kettu 映射为 off）；
+// ultra 不在其中，混进去会被过滤，这里只下发稳定支持的标准档位。
+const ALLOWED_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
+const MAX_MODEL_LIST_CHARS = 8 * 1024 * 1024
+const HEADERS_TIMEOUT_MS = 30000
+const STREAM_HEADERS_TIMEOUT_MS = 300000
+
+/** 禁止转发给上游的 hop-by-hop / Kettu 自管头。 @type {Record<string, boolean>} */
+const DROP_REQUEST_HEADERS = {
+  host: true,
+  connection: true,
+  'content-length': true,
+  'transfer-encoding': true,
+  upgrade: true,
+  'keep-alive': true,
+  'proxy-connection': true,
+  'proxy-authorization': true,
+  te: true,
+  trailer: true,
+  expect: true,
+  'accept-encoding': true,
+}
+
+/** @type {string} 监听器完整 URL（含 32 位随机路径 secret），如 http://127.0.0.1:10101/<hex> */
+let listenerUrl = ''
+/** @type {string} 本次脚本运行中已成功注册的 baseUrl，避免重复 register 冲掉同步来的 reasoningLevels */
+let registeredBaseUrl = ''
+/** 同步序号：并发触发时只有最新一次生效 */
+let syncTicket = 0
+/** @type {{ total: number, withEfforts: number } | null} */
+let lastModelStats = null
+
+
+/**
+ * 提取异常文本。
+ * @param {unknown} err
+ */
+function errMessage(err) {
+  return err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err)
+}
+
+/**
+ * 安全设置状态栏文本（status.set 上限 120 字符，截断保护且不阻断主流程）。
+ * @param {string} text
+ */
+async function setStatus(text) {
+  const short = text.replace(/\s+/g, ' ').trim().slice(0, 118)
+  await kettu.call('status.set', short).catch(() => {})
+}
+
+/**
+ * 规范化上游地址：去掉末尾斜杠，确保以 /v1 结尾。
+ * @param {string} raw
+ */
+function normalizeUpstream(raw) {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '')
+  if (!/^https?:\/\/[^\s/]+/i.test(trimmed)) throw new Error('上游地址格式不正确')
+  return /\/v1$/i.test(trimmed) ? trimmed : trimmed + '/v1'
+}
+
+/** 从监听器 URL 提取 origin（QuickJS 无 URL 类，用正则）。 @param {string} url */
+function originOf(url) {
+  const m = /^(https?:\/\/[^/?#]+)/i.exec(String(url || ''))
+  return m ? m[1].toLowerCase() : ''
+}
+
+/**
+ * 把监听器收到的 event.path 映射为上游 /v1 下的路径（保留 query）。
+ * 兼容 /models、/v1/models、/chat/completions、/v1/chat/completions。
+ * @param {string} upstreamBase
+ * @param {string} eventPath
+ * @param {string} search
+ */
+function targetUrlFor(upstreamBase, eventPath, search) {
+  let p = String(eventPath || '').replace(/^\/+/, '')
+  if (/^v1(\/|$)/i.test(p)) p = p.slice(2).replace(/^\/+/, '')
+  if (!p) p = 'models'
+  return upstreamBase + '/' + p + (search || '')
+}
+
+/**
+ * 清洗请求头：去 hop-by-hop 与禁用名，强制 identity 编码（SSE 与 JSON 不压缩，直接透传/改写）。
+ * @param {Record<string, string>} raw
+ */
+function cleanHeaders(raw) {
+  /** @type {Record<string, string>} */
+  const out = {}
+  let count = 0
+  for (const key of Object.keys(raw || {})) {
+    const lower = key.toLowerCase()
+    if (DROP_REQUEST_HEADERS[lower]) continue
+    if (!/^[A-Za-z0-9-]{1,100}$/.test(lower)) continue
+    out[lower] = String(raw[key])
+    if (++count >= 48) break
+  }
+  out['accept-encoding'] = 'identity'
+  return out
+}
+
+/**
+ * 从 OpenCodex 模型条目提取标准思考档位数组。
+ * 兼容 Grok 风格 reasoning_efforts: [{value,label}] / ["low",...] 以及 capabilities.reasoning_effort: [...]。
+ * @param {Record<string, any>} item
+ * @returns {string[]}
+ */
+function extractEffortLevels(item) {
+  const caps = item && item.capabilities && typeof item.capabilities === 'object' ? item.capabilities : null
+  const raw =
+    (caps && Array.isArray(caps.reasoning_effort) ? caps.reasoning_effort : null) ||
+    (Array.isArray(item.reasoning_efforts) ? item.reasoning_efforts : null) ||
+    (Array.isArray(item.reasoning_levels) ? item.reasoning_levels : null)
+  if (!raw) return []
+  /** @type {string[]} */
+  const levels = []
+  for (const entry of raw) {
+    const value = typeof entry === 'string' ? entry : entry && typeof entry.value === 'string' ? entry.value : ''
+    const v = value.trim().toLowerCase()
+    if (ALLOWED_LEVELS.indexOf(v) >= 0 && levels.indexOf(v) < 0) levels.push(v)
+  }
+  return levels
+}
+
+/**
+ * 改写 /models 响应体，注入 reasoning 与 reasoning_levels，并记录统计。
+ * @param {string} text
+ * @returns {string}
+ */
+function rewriteModelsPayload(text) {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch (_e) {
+    return text
+  }
+  const list = Array.isArray(data) ? data : data && Array.isArray(data.data) ? data.data : data && Array.isArray(data.models) ? data.models : null
+  if (!list) return text
+  let withEfforts = 0
+  let total = 0
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    total++
+    const levels = extractEffortLevels(item)
+    if (levels.length > 0) {
+      item.reasoning = true
+      item.reasoning_levels = levels
+      withEfforts++
+    } else if (item.reasoning !== true) {
+      const caps = item.capabilities && typeof item.capabilities === 'object' ? item.capabilities : {}
+      if (item.supports_reasoning === true || item.supports_reasoning_effort === true || caps.supports_reasoning === true) {
+        item.reasoning = true
+      }
+    }
+  }
+  lastModelStats = { total: total, withEfforts: withEfforts }
+  return JSON.stringify(data)
+}
+
+/**
+ * 把上游模型列表转成 providers.register 可用的初始 models（白名单字段，避免 modelsOf 报错）。
+ * @param {string} text
+ * @returns {import('@kettuai/plugin-api').ProviderModelInput[]}
+ */
+function initialProviderModels(text) {
+  const models = []
+  try {
+    const data = JSON.parse(text)
+    const list = Array.isArray(data) ? data : data && Array.isArray(data.data) ? data.data : []
+    for (const item of list) {
+      if (!item || typeof item.id !== 'string' || !item.id) continue
+      /** @type {import('@kettuai/plugin-api').ProviderModelInput} */
+      const entry = { id: item.id }
+      if (typeof item.name === 'string' && item.name && item.name.length <= 128) entry.name = item.name
+      const ctx = Number(item.context_window || (item.capabilities && item.capabilities.context_window) || item.contextWindow)
+      if (Number.isInteger(ctx) && ctx >= 1000 && ctx <= 100000000) entry.contextWindow = ctx
+      const maxOut = Number(item.max_output_tokens || (item.capabilities && item.capabilities.max_output_tokens) || item.maxOutputTokens)
+      if (Number.isInteger(maxOut) && maxOut >= 1 && maxOut <= 100000000) entry.maxOutputTokens = maxOut
+      if (extractEffortLevels(item).length > 0) entry.reasoning = true
+      models.push(entry)
+    }
+  } catch (_e) {}
+  return models
+}
+
+/**
+ * 读取 network.open 的 handle 全部文本（保证未压缩、UTF-8 边界完整），并负责关闭 handle。
+ * @param {string} handle
+ */
+async function readAllHandleText(handle) {
+  const parts = []
+  let size = 0
+  try {
+    for (;;) {
+      const part = await kettu.call('network.read', handle)
+      if (part && part.data) {
+        size += part.data.length
+        if (size > MAX_MODEL_LIST_CHARS) throw new Error('模型列表响应过大')
+        parts.push(part.data)
+      }
+      if (!part || part.done) break
+    }
+  } finally {
+    await kettu.call('network.close', handle).catch(() => {})
+  }
+  return parts.join('')
+}
+
+/** 构造 JSON 响应给监听器调用方。 @param {number} status @param {any} payload */
+function jsonAnswer(status, payload) {
+  return { status: status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }
+}
+
+/**
+ * 拉取上游模型列表文本。
+ * @param {string} upstreamBase
+ */
+async function fetchUpstreamModelsText(upstreamBase) {
+  const res = await kettu.call('network.open', upstreamBase + '/models', {
+    method: 'GET',
+    headers: { 'accept-encoding': 'identity' },
+    timeoutMs: HEADERS_TIMEOUT_MS,
+  })
+  const text = await readAllHandleText(res.handle)
+  if (res.status < 200 || res.status >= 300) throw new Error('上游 /models 返回 HTTP ' + res.status)
+  return text
+}
+
+/** 处理监听器收到的请求。 @param {import('@kettuai/plugin-api').ListenerRequest} event */
+async function onListenerRequest(event) {
+  let cleanPath = String(event.path || '').replace(/^\/+/, '')
+  if (/^v1(\/|$)/i.test(cleanPath)) cleanPath = cleanPath.slice(2).replace(/^\/+/, '')
+  if (event.method === 'GET' && cleanPath === 'healthz') {
+    return jsonAnswer(200, { ok: true, provider: PROVIDER_LOCAL_ID, models: lastModelStats })
+  }
+
+  const upstreamRaw = await kettu.call('settings.get', 'upstream_url')
+  const upstreamBase = normalizeUpstream(typeof upstreamRaw === 'string' ? upstreamRaw : '')
+  const url = targetUrlFor(upstreamBase, event.path, event.search || '')
+  const headers = cleanHeaders(event.headers || {})
+
+  if (event.method === 'GET' && cleanPath === 'models') {
+    const res = await kettu.call('network.open', url, { method: 'GET', headers: headers, timeoutMs: HEADERS_TIMEOUT_MS })
+    const text = await readAllHandleText(res.handle)
+    const body = res.status >= 200 && res.status < 300 ? rewriteModelsPayload(text) : text
+    return { status: res.status, headers: { 'content-type': 'application/json' }, body: body }
+  }
+
+  /** @type {import('@kettuai/plugin-api').RequestBody | undefined} */
+  let body
+  if (event.method !== 'GET' && event.method !== 'HEAD') {
+    if (event.bodyHandle) body = { handle: event.bodyHandle }
+    else if (typeof event.body === 'string' && event.body.length > 0) {
+      body = event.encoding === 'base64' ? { base64: event.body } : event.body
+    }
+  }
+
+  const res = await kettu.call('network.open', url, {
+    method: event.method,
+    headers: headers,
+    ...(body !== undefined ? { body: body } : {}),
+    timeoutMs: STREAM_HEADERS_TIMEOUT_MS,
+  })
+  // 流式正文交给 Kettu 宿主直接管道传输（不经脚本内存，无 2 秒脚本时限限制）
+  const ctype = res.headers['content-type'] || 'application/json'
+  return { status: res.status, headers: { 'content-type': ctype }, body: { handle: res.handle } }
+}
+
+/** 简短状态栏提示：用户未保存 url 设置项时给出可操作的指引。 */
+async function syncProvider() {
+  const ticket = ++syncTicket
+  try {
+    if (!listenerUrl) throw new Error('监听器尚未就绪')
+    const upstreamSetting = await kettu.call('settings.get', 'upstream_url')
+    const upstreamBase = normalizeUpstream(String(upstreamSetting || ''))
+
+    // 1. 先确认能连上游（若 upstream_url 尚未被用户保存，network.custom 会在这里拒绝 http 私网地址）
+    let modelsText = ''
+    try {
+      modelsText = await fetchUpstreamModelsText(upstreamBase)
+    } catch (err) {
+      if (ticket !== syncTicket) return
+      await setStatus('待授权上游：请在插件设置里把「OpenCodex 上游地址」点保存一次（或末尾加 / 再删掉）')
+      console.warn('upstream not reachable yet:', errMessage(err))
+      return
+    }
+    if (ticket !== syncTicket) return
+    rewriteModelsPayload(modelsText)
+
+    // 2. 已用相同 baseUrl 注册过则不重复 register，防止覆盖 Kettu 已同步的 reasoningLevels
+    const desiredBaseUrl = listenerUrl.replace(/\/+$/, '') + '/v1'
+    if (registeredBaseUrl === desiredBaseUrl) {
+      const s = lastModelStats
+      await setStatus(s ? `运行中：${s.total} 个模型（${s.withEfforts} 个精确思考档位）` : '运行中')
+      return
+    }
+
+    const initialModels = initialProviderModels(modelsText)
+    if (initialModels.length === 0) {
+      await setStatus('上游模型列表为空，请检查 OpenCodex 是否在运行')
+      return
+    }
+    try {
+      await kettu.call('providers.register', {
+        id: PROVIDER_LOCAL_ID,
+        name: PROVIDER_DISPLAY_NAME,
+        protocol: 'chat',
+        baseUrl: desiredBaseUrl,
+        models: initialModels,
+      })
+    } catch (err) {
+      const msg = errMessage(err)
+      if (/baseUrl|origin|https/i.test(msg)) {
+        await setStatus(`待授权桥接地址：请在插件设置里保存一次桥接地址（origin 需为 ${originOf(listenerUrl)}）`)
+      } else {
+        await setStatus('注册供应商失败：' + msg.slice(0, 120))
+      }
+      console.warn('providers.register failed:', msg)
+      return
+    }
+    registeredBaseUrl = desiredBaseUrl
+    const s = lastModelStats
+    await setStatus(s ? `运行中：已注入模型供应商（${s.total} 个模型，${s.withEfforts} 个精确档位；可点一次「同步模型」立即刷新档位）` : '运行中：已注入模型供应商')
+  } catch (err) {
+    const msg = errMessage(err)
+    console.warn('syncProvider error:', msg)
+    await setStatus('桥接异常：' + msg.slice(0, 120))
+  }
+}
+
+/** 启动监听器（固定 10101，被占时回退系统分配空闲端口）。 */
+async function startListener() {
+  try {
+    const l = await kettu.call('network.listen', { name: LISTENER_NAME, port: PREFERRED_PORT })
+    listenerUrl = l.url
+  } catch (_e) {
+    const l = await kettu.call('network.listen', { name: LISTENER_NAME })
+    listenerUrl = l.url
+  }
+  await syncProvider()
+}
+
+// 顶层注册所有事件监听器（Kettu 要求同步注册，不在回调注册前跑慢操作）
+kettu.on('network.request', async (event) => {
+  try {
+    return await onListenerRequest(event)
+  } catch (err) {
+    const msg = errMessage(err)
+    return jsonAnswer(502, { error: { message: 'OpenCodex 桥接转发失败：' + msg, type: 'bad_gateway' } })
+  }
+})
+
+kettu.on('settings.changed', async (event) => {
+  if (event.key !== 'listen_origin' && event.key !== 'upstream_url') return
+  await syncProvider()
+})
+
+void startListener().catch(async (err) => {
+  const msg = errMessage(err)
+  console.error('bridge listener failed:', msg)
+  await setStatus('桥接启动失败：' + msg.slice(0, 120)).catch(() => {})
+})
