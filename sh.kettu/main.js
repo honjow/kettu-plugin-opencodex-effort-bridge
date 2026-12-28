@@ -299,11 +299,26 @@ async function syncProvider() {
     if (ticket !== syncTicket) return
     rewriteModelsPayload(modelsText)
 
-    // 2. 已用相同 baseUrl 注册过则不重复 register，防止覆盖 Kettu 已同步的 reasoningLevels
+    // 2. 已用相同 baseUrl 注册过则不重复 register（含 reload/重启后通过 providers.list 查到的既有供应商），
+    //    防止 modelsOf 重建模型对象而覆盖 Kettu 已同步的 reasoningLevels。
     const desiredBaseUrl = listenerUrl.replace(/\/+$/, '') + '/v1'
-    if (registeredBaseUrl === desiredBaseUrl) {
+    let alreadyRegistered = registeredBaseUrl === desiredBaseUrl
+    if (!alreadyRegistered) {
+      try {
+        const existing = await kettu.call('providers.list')
+        const match = existing.find((p) => {
+          const chatUrl = p && p.endpoints ? p.endpoints.chat : ''
+          return typeof chatUrl === 'string' && chatUrl.replace(/\/+$/, '') === desiredBaseUrl && p.models && p.models.length > 0
+        })
+        if (match) alreadyRegistered = true
+      } catch (err) {
+        console.warn('providers.list check failed, will try register:', errMessage(err))
+      }
+    }
+    if (alreadyRegistered) {
+      registeredBaseUrl = desiredBaseUrl
       const s = lastModelStats
-      await setStatus(s ? `运行中：${s.total} 个模型（${s.withEfforts} 个精确思考档位）` : '运行中')
+      await setStatus(s ? `运行中：${s.total} 个模型（${s.withEfforts} 个带思考档位）` : '运行中')
       return
     }
 

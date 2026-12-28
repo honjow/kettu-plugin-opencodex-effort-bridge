@@ -17,6 +17,7 @@
         "network.listen",
         "network.custom",
         "providers.register",
+        "providers.read",
         "background"
       ],
       "settings": [

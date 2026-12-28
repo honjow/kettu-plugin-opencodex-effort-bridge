@@ -183,3 +183,30 @@ test('passes through upstream errors and answers healthz probe', async () => {
   assert.equal(failed.status, 503)
   assert.match(failed.body, /upstream down/)
 })
+
+test('skips providers.register after script reload when provider already exists at same baseUrl', async () => {
+  // 先跑一次正常脚本，拿到监听器 URL
+  const first = loadPlugin(root, {
+    fetch: () => ({ status: 200, body: JSON.stringify(sampleUpstreamModels()) }),
+  })
+  await waitFor(() => first.providers.size === 1, 'first provider registration')
+  const firstProvider = [...first.providers.values()][0]
+
+  // 模拟脚本重新加载（reload_plugin / Kettu 重启）：宿主 providers.list 里已经有该供应商且带模型
+  const reloaded = loadPlugin(root, {
+    providers: [
+      {
+        id: 'p123456789abc-opencodex',
+        name: 'OpenCodex 桥',
+        kind: 'plugin',
+        presetId: null,
+        isLocal: true,
+        endpoints: { chat: firstProvider.baseUrl },
+        models: firstProvider.models.map((m) => m.id),
+      },
+    ],
+    fetch: () => ({ status: 200, body: JSON.stringify(sampleUpstreamModels()) }),
+  })
+  await waitFor(() => reloaded.statuses.some((s) => String(s).includes('运行中')), 'running status on reload')
+  assert.equal(reloaded.providers.size, 0, 'reload must not call providers.register again and wipe reasoningLevels')
+})
