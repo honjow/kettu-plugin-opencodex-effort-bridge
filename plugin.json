@@ -52,6 +52,21 @@
             "zh": "OpenCodex 的 API 地址。同样点一下保存（或末尾加 / 再删掉、点别处）授权桥接访问它。",
             "zh-CN": "OpenCodex 的 API 地址。同样点一下保存（或末尾加 / 再删掉、点别处）授权桥接访问它。"
           }
+        },
+        {
+          "key": "provider_name",
+          "type": "string",
+          "default": "OpenCodex 桥",
+          "title": {
+            "en": "Provider display name",
+            "zh": "供应商显示名称",
+            "zh-CN": "供应商显示名称"
+          },
+          "description": {
+            "en": "Name shown for this provider in model pickers (default: OpenCodex 桥). Leave empty to restore the default.",
+            "zh": "模型选择器和输入框下方显示的名字（默认「OpenCodex 桥」）。留空恢复默认；改名后建议到供应商页点一次「同步模型」。",
+            "zh-CN": "模型选择器和输入框下方显示的名字（默认「OpenCodex 桥」）。留空恢复默认；改名后建议到供应商页点一次「同步模型」。"
+          }
         }
       ]
     }

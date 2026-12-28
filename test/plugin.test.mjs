@@ -210,3 +210,49 @@ test('skips providers.register after script reload when provider already exists 
   await waitFor(() => reloaded.statuses.some((s) => String(s).includes('运行中')), 'running status on reload')
   assert.equal(reloaded.providers.size, 0, 'reload must not call providers.register again and wipe reasoningLevels')
 })
+
+test('uses custom provider_name on register and falls back to default when blank', async () => {
+  const custom = loadPlugin(root, {
+    settings: { provider_name: '  我的   OCX  ' },
+    fetch: () => ({ status: 200, body: JSON.stringify(sampleUpstreamModels()) }),
+  })
+  await waitFor(() => custom.providers.size === 1, 'custom name provider registration')
+  assert.equal([...custom.providers.values()][0].name, '我的 OCX')
+
+  const blank = loadPlugin(root, {
+    settings: { provider_name: '   ' },
+    fetch: () => ({ status: 200, body: JSON.stringify(sampleUpstreamModels()) }),
+  })
+  await waitFor(() => blank.providers.size === 1, 'default name provider registration')
+  assert.equal([...blank.providers.values()][0].name, 'OpenCodex 桥')
+})
+
+test('renames registered provider via providers.update without re-registering models', async () => {
+  const plugin = loadPlugin(root, {
+    fetch: () => ({ status: 200, body: JSON.stringify(sampleUpstreamModels()) }),
+  })
+  await waitFor(() => plugin.providers.size === 1, 'provider registration')
+  const key = [...plugin.providers.keys()][0]
+  const before = plugin.providers.get(key)
+
+  // 连续输入两次：防抖计时器只让最后一次生效
+  plugin.setSetting('provider_name', '中间名')
+  await plugin.emit('settings.changed', { key: 'provider_name', secret: false, value: '中间名' })
+  plugin.setSetting('provider_name', 'OCX 自定义')
+  await plugin.emit('settings.changed', { key: 'provider_name', secret: false, value: 'OCX 自定义' })
+  await plugin.advance(100)
+  assert.equal(plugin.providers.get(key).name, 'OpenCodex 桥', 'debounce must not rename before 600ms')
+  await plugin.advance(600)
+  await waitFor(() => plugin.providers.get(key).name === 'OCX 自定义', 'provider rename')
+
+  assert.equal(plugin.providers.get(key).baseUrl, before.baseUrl)
+  assert.equal(plugin.providers.get(key).models.length, before.models.length)
+  assert.ok(plugin.statuses.some((s) => String(s).includes('已改名为「OCX 自定义」')))
+  assert.ok(!plugin.statuses.some((s) => String(s).includes('中间名')))
+
+  // 清空名称恢复默认名
+  plugin.setSetting('provider_name', '')
+  await plugin.emit('settings.changed', { key: 'provider_name', secret: false, value: '' })
+  await plugin.advance(700)
+  await waitFor(() => plugin.providers.get(key).name === 'OpenCodex 桥', 'restore default name')
+})

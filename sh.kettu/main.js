@@ -10,7 +10,8 @@
 
 const LISTENER_NAME = 'opencodex-effort-bridge'
 const PROVIDER_LOCAL_ID = 'opencodex'
-const PROVIDER_DISPLAY_NAME = 'OpenCodex 桥'
+const DEFAULT_PROVIDER_NAME = 'OpenCodex 桥'
+const MAX_PROVIDER_NAME_CHARS = 32
 const PREFERRED_PORT = 10101
 // DSH deepseek 适配器支持 off/minimal/low/medium/high/xhigh/max（none 由 Kettu 映射为 off）；
 // ultra 不在其中，混进去会被过滤，这里只下发稳定支持的标准档位。
@@ -39,6 +40,10 @@ const DROP_REQUEST_HEADERS = {
 let listenerUrl = ''
 /** @type {string} 本次脚本运行中已成功注册的 baseUrl，避免重复 register 冲掉同步来的 reasoningLevels */
 let registeredBaseUrl = ''
+/** @type {string} 本次脚本运行中最近应用过的显示名，防止 providers.list 延迟导致重复 update */
+let lastAppliedName = ''
+/** @type {any} provider_name 输入防抖计时器 */
+let nameSyncTimer = null
 /** 同步序号：并发触发时只有最新一次生效 */
 let syncTicket = 0
 /** @type {{ total: number, withEfforts: number } | null} */
@@ -60,6 +65,19 @@ function errMessage(err) {
 async function setStatus(text) {
   const short = text.replace(/\s+/g, ' ').trim().slice(0, 118)
   await kettu.call('status.set', short).catch(() => {})
+}
+
+/**
+ * 读取用户自定义的供应商显示名：去首尾空白与换行，限长 32 字符，留空回退默认名。
+ */
+async function getProviderDisplayName() {
+  try {
+    const raw = await kettu.call('settings.get', 'provider_name')
+    const clean = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, MAX_PROVIDER_NAME_CHARS) : ''
+    return clean || DEFAULT_PROVIDER_NAME
+  } catch (_e) {
+    return DEFAULT_PROVIDER_NAME
+  }
 }
 
 /**
@@ -302,24 +320,42 @@ async function syncProvider() {
     // 2. 已用相同 baseUrl 注册过则不重复 register（含 reload/重启后通过 providers.list 查到的既有供应商），
     //    防止 modelsOf 重建模型对象而覆盖 Kettu 已同步的 reasoningLevels。
     const desiredBaseUrl = listenerUrl.replace(/\/+$/, '') + '/v1'
+    const desiredName = await getProviderDisplayName()
+    if (ticket !== syncTicket) return
+    /** @type {any} */
+    let matched = null
     let alreadyRegistered = registeredBaseUrl === desiredBaseUrl
-    if (!alreadyRegistered) {
+    if (!alreadyRegistered || lastAppliedName !== desiredName) {
       try {
         const existing = await kettu.call('providers.list')
-        const match = existing.find((p) => {
+        matched = existing.find((p) => {
           const chatUrl = p && p.endpoints ? p.endpoints.chat : ''
           return typeof chatUrl === 'string' && chatUrl.replace(/\/+$/, '') === desiredBaseUrl && p.models && p.models.length > 0
-        })
-        if (match) alreadyRegistered = true
+        }) || null
+        if (matched) alreadyRegistered = true
       } catch (err) {
-        console.warn('providers.list check failed, will try register:', errMessage(err))
+        console.warn('providers.list check failed:', errMessage(err))
       }
     }
     if (alreadyRegistered) {
       registeredBaseUrl = desiredBaseUrl
-      const s = lastModelStats
-      await setStatus(s ? `运行中：${s.total} 个模型（${s.withEfforts} 个带思考档位）` : '运行中')
-      return
+      const currentName = matched && matched.name ? String(matched.name) : lastAppliedName || desiredName
+      if (currentName !== desiredName && lastAppliedName !== desiredName) {
+        try {
+          await kettu.call('providers.update', { id: PROVIDER_LOCAL_ID, name: desiredName })
+          lastAppliedName = desiredName
+          await setStatus(`已改名为「${desiredName}」（可在供应商页点一次「同步模型」刷新精确档位）`)
+          return
+        } catch (err) {
+          console.warn('providers.update rename failed, falling back to register:', errMessage(err))
+          // 落入下方 register 分支以新名称注册
+        }
+      } else {
+        if (!lastAppliedName) lastAppliedName = currentName
+        const s = lastModelStats
+        await setStatus(s ? `运行中：${s.total} 个模型（${s.withEfforts} 个带思考档位）` : '运行中')
+        return
+      }
     }
 
     const initialModels = initialProviderModels(modelsText)
@@ -330,7 +366,7 @@ async function syncProvider() {
     try {
       await kettu.call('providers.register', {
         id: PROVIDER_LOCAL_ID,
-        name: PROVIDER_DISPLAY_NAME,
+        name: desiredName,
         protocol: 'chat',
         baseUrl: desiredBaseUrl,
         models: initialModels,
@@ -346,6 +382,7 @@ async function syncProvider() {
       return
     }
     registeredBaseUrl = desiredBaseUrl
+    lastAppliedName = desiredName
     const s = lastModelStats
     await setStatus(s ? `运行中：已注入模型供应商（${s.total} 个模型，${s.withEfforts} 个精确档位；可点一次「同步模型」立即刷新档位）` : '运行中：已注入模型供应商')
   } catch (err) {
@@ -378,6 +415,15 @@ kettu.on('network.request', async (event) => {
 })
 
 kettu.on('settings.changed', async (event) => {
+  if (event.key === 'provider_name') {
+    // 输入框连续编辑时防抖，避免每个字符都重建一次供应商模型表
+    if (nameSyncTimer !== null) clearTimeout(nameSyncTimer)
+    nameSyncTimer = setTimeout(() => {
+      nameSyncTimer = null
+      void syncProvider()
+    }, 600)
+    return
+  }
   if (event.key !== 'listen_origin' && event.key !== 'upstream_url') return
   await syncProvider()
 })
