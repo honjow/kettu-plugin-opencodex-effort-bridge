@@ -164,22 +164,44 @@ test('does not re-register provider on redundant settings change (preserves sync
   assert.deepEqual(plugin.providers.get(id).models[0].reasoningLevels, ['low', 'medium', 'high'])
 })
 
-test('passes through upstream errors and answers healthz probe', async () => {
+test('serves cached /models instantly under upstream stalls and without cache passes through upstream 503', async () => {
+  let modelsCalls = 0
   let failModels = false
   const plugin = loadPlugin(root, {
     fetch: (req) => {
-      if (req.url.endsWith('/models') && !failModels) return { status: 200, body: JSON.stringify(sampleUpstreamModels()) }
+      if (req.url.endsWith('/models')) {
+        modelsCalls++
+        if (failModels) return { status: 503, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: { message: 'upstream down' } }) }
+        return { status: 200, body: JSON.stringify(sampleUpstreamModels()) }
+      }
       return { status: 503, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: { message: 'upstream down' } }) }
     },
   })
   await waitFor(() => plugin.providers.size === 1, 'provider registration')
+  const callsAfterStart = modelsCalls
 
   const health = await plugin.request(LISTENER_NAME, { method: 'GET', path: '/healthz' })
   assert.equal(health.status, 200)
   assert.equal(JSON.parse(health.body).ok, true)
 
+  // 根因回归测试：上游冷缓存刷新超 5 秒时，桥接器用内存缓存毫秒返回，避免 Kettu 探测误标「未运行」(not_running)。
+  // 上游挂掉时已有缓存同样返回 200 与缓存模型，绝不返回空列表清空模型。
   failModels = true
-  const failed = await plugin.request(LISTENER_NAME, { method: 'GET', path: '/v1/models' })
+  for (let i = 0; i < 5; i++) {
+    const cached = await plugin.request(LISTENER_NAME, { method: 'GET', path: '/v1/models' })
+    assert.equal(cached.status, 200)
+    const list = JSON.parse(cached.body).data
+    assert.equal(list.length, 4)
+    assert.deepEqual(list[0].reasoning_levels, ['low', 'medium', 'high', 'xhigh', 'max'])
+  }
+  assert.equal(modelsCalls, callsAfterStart, 'cached /models must not hit slow upstream on each probe')
+
+  // 无缓存的全新实例且上游 503：如实透传 503 与上游错误原因，不伪造空模型列表。
+  // 理由：缓存只解决「已有缓存后上游慢/抖」，首次冷启动仍须如实反映上游不可用。
+  const cold = loadPlugin(root, {
+    fetch: () => ({ status: 503, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: { message: 'upstream down' } }) }),
+  })
+  const failed = await cold.request(LISTENER_NAME, { method: 'GET', path: '/v1/models' })
   assert.equal(failed.status, 503)
   assert.match(failed.body, /upstream down/)
 })

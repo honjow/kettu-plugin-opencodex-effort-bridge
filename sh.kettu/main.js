@@ -19,6 +19,10 @@ const ALLOWED_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
 const MAX_MODEL_LIST_CHARS = 8 * 1024 * 1024
 const HEADERS_TIMEOUT_MS = 30000
 const STREAM_HEADERS_TIMEOUT_MS = 300000
+// Kettu 对本地供应商的健康检查超时仅 5 秒，且超时一律误标为「未运行」(errorKind: not_running)。
+// OpenCodex 冷缓存拉取模型目录常需 5 秒以上，因此 /models 必须走内存缓存秒回 + 后台异步刷新。
+const MODELS_CACHE_TTL_MS = 20 * 1000
+const MODELS_FAIL_BACKOFF_MS = 60 * 1000
 
 /** 禁止转发给上游的 hop-by-hop / Kettu 自管头。 @type {Record<string, boolean>} */
 const DROP_REQUEST_HEADERS = {
@@ -48,6 +52,13 @@ let nameSyncTimer = null
 let syncTicket = 0
 /** @type {{ total: number, withEfforts: number } | null} */
 let lastModelStats = null
+/** @type {string | null} 已注入思考档位的模型列表 JSON 字符串缓存，收到探测立即返回 */
+let cachedModelsBody = null
+let cachedModelsAt = 0
+let modelsFailAt = 0
+let modelsCacheGen = 0
+/** @type {Promise<string> | null} 进行中的上游模型拉取（单飞去重，预热与请求共享同一次） */
+let modelsInflight = null
 
 
 /**
@@ -252,8 +263,45 @@ async function fetchUpstreamModelsText(upstreamBase) {
     timeoutMs: HEADERS_TIMEOUT_MS,
   })
   const text = await readAllHandleText(res.handle)
-  if (res.status < 200 || res.status >= 300) throw new Error('上游 /models 返回 HTTP ' + res.status)
+  if (res.status < 200 || res.status >= 300) {
+    throw Object.assign(new Error('上游 /models 返回 HTTP ' + res.status + (text ? ': ' + text.slice(0, 200) : '')), { status: res.status })
+  }
   return text
+}
+
+/** 从上游拉取模型并写入缓存（带代数检查，防止改上游地址后旧请求覆盖新缓存）。 */
+async function pullAndCacheModels() {
+  const gen = modelsCacheGen
+  const upstreamRaw = await kettu.call('settings.get', 'upstream_url')
+  const upstreamBase = normalizeUpstream(typeof upstreamRaw === 'string' ? upstreamRaw : '')
+  const text = await fetchUpstreamModelsText(upstreamBase)
+  const body = rewriteModelsPayload(text)
+  if (gen === modelsCacheGen) {
+    cachedModelsBody = body
+    cachedModelsAt = Date.now()
+    modelsFailAt = 0
+  }
+  return body
+}
+
+/** 单飞拉取最新模型（并发调用共享同一个 Promise）。 */
+function ensureModelsBody() {
+  if (!modelsInflight) {
+    modelsInflight = pullAndCacheModels().finally(() => {
+      modelsInflight = null
+    })
+  }
+  return modelsInflight
+}
+
+/** 后台异步刷新缓存：不阻塞当前 HTTP 响应，失败保留旧缓存并按 60 秒退避。 */
+function refreshModelsInBackground() {
+  if (modelsInflight) return
+  if (modelsFailAt && Date.now() - modelsFailAt < MODELS_FAIL_BACKOFF_MS) return
+  void ensureModelsBody().catch((err) => {
+    modelsFailAt = Date.now()
+    console.warn('models background refresh failed:', errMessage(err))
+  })
 }
 
 /** 处理监听器收到的请求。 @param {import('@kettuai/plugin-api').ListenerRequest} event */
@@ -270,10 +318,19 @@ async function onListenerRequest(event) {
   const headers = cleanHeaders(event.headers || {})
 
   if (event.method === 'GET' && cleanPath === 'models') {
-    const res = await kettu.call('network.open', url, { method: 'GET', headers: headers, timeoutMs: HEADERS_TIMEOUT_MS })
-    const text = await readAllHandleText(res.handle)
-    const body = res.status >= 200 && res.status < 300 ? rewriteModelsPayload(text) : text
-    return { status: res.status, headers: { 'content-type': 'application/json' }, body: body }
+    // 有缓存：立即毫秒级返回，过期则后台异步拉新（stale-while-revalidate），保证 Kettu 探测永不触发 5 秒超时。
+    if (cachedModelsBody !== null) {
+      if (Date.now() - cachedModelsAt >= MODELS_CACHE_TTL_MS) refreshModelsInBackground()
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: cachedModelsBody }
+    }
+    // 首次启动缓存尚未就绪：透传拉取结果，失败按上游状态码如实返回（不返回假空列表以免清空模型）。
+    try {
+      const body = await ensureModelsBody()
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: body }
+    } catch (err) {
+      const status = err && typeof err === 'object' && 'status' in err && typeof err.status === 'number' ? err.status : 502
+      return jsonAnswer(status, { error: { message: '上游模型列表暂不可用：' + errMessage(err), type: 'bad_gateway' } })
+    }
   }
 
   /** @type {import('@kettuai/plugin-api').RequestBody | undefined} */
@@ -305,9 +362,13 @@ async function syncProvider() {
     const upstreamBase = normalizeUpstream(String(upstreamSetting || ''))
 
     // 1. 先确认能连上游（若 upstream_url 尚未被用户保存，network.custom 会在这里拒绝 http 私网地址）
-    let modelsText = ''
+    let modelsBody = ''
     try {
-      modelsText = await fetchUpstreamModelsText(upstreamBase)
+      if (cachedModelsBody !== null && Date.now() - cachedModelsAt < MODELS_CACHE_TTL_MS) {
+        modelsBody = cachedModelsBody
+      } else {
+        modelsBody = await ensureModelsBody()
+      }
     } catch (err) {
       if (ticket !== syncTicket) return
       await setStatus('待授权上游：请在插件设置里把「OpenCodex 上游地址」点保存一次（或末尾加 / 再删掉）')
@@ -315,7 +376,6 @@ async function syncProvider() {
       return
     }
     if (ticket !== syncTicket) return
-    rewriteModelsPayload(modelsText)
 
     // 2. 已用相同 baseUrl 注册过则不重复 register（含 reload/重启后通过 providers.list 查到的既有供应商），
     //    防止 modelsOf 重建模型对象而覆盖 Kettu 已同步的 reasoningLevels。
@@ -358,7 +418,7 @@ async function syncProvider() {
       }
     }
 
-    const initialModels = initialProviderModels(modelsText)
+    const initialModels = initialProviderModels(modelsBody)
     if (initialModels.length === 0) {
       await setStatus('上游模型列表为空，请检查 OpenCodex 是否在运行')
       return
@@ -401,6 +461,8 @@ async function startListener() {
     const l = await kettu.call('network.listen', { name: LISTENER_NAME })
     listenerUrl = l.url
   }
+  // 监听器一打开就立刻后台预热模型缓存，不等外部探测触发。
+  void ensureModelsBody().catch(() => {})
   await syncProvider()
 }
 
@@ -425,6 +487,13 @@ kettu.on('settings.changed', async (event) => {
     return
   }
   if (event.key !== 'listen_origin' && event.key !== 'upstream_url') return
+  if (event.key === 'upstream_url') {
+    // 上游地址变化时作废旧缓存与退避，立即拉取新上游
+    modelsCacheGen++
+    cachedModelsBody = null
+    cachedModelsAt = 0
+    modelsFailAt = 0
+  }
   await syncProvider()
 })
 
