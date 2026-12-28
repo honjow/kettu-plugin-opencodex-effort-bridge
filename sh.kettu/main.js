@@ -10,7 +10,7 @@
 
 const LISTENER_NAME = 'opencodex-effort-bridge'
 const PROVIDER_LOCAL_ID = 'opencodex'
-const PROVIDER_DISPLAY_NAME = 'OpenCodex（思考深度桥接）'
+const PROVIDER_DISPLAY_NAME = 'OpenCodex 桥'
 const PREFERRED_PORT = 10101
 // DSH deepseek 适配器支持 off/minimal/low/medium/high/xhigh/max（none 由 Kettu 映射为 off）；
 // ultra 不在其中，混进去会被过滤，这里只下发稳定支持的标准档位。
