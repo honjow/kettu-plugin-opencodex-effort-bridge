@@ -5,6 +5,7 @@ import { loadPlugin } from '@kettuai/plugin-api/testing'
 
 const root = path.resolve(import.meta.dirname, '..')
 const LISTENER_NAME = 'opencodex-effort-bridge'
+const INLINE_THRESHOLD_FOR_TEST = 700 * 1024
 
 /** 构造贴近 OpenCodex 真实 /v1/models 的响应数据（Grok 风格 reasoning_efforts + capabilities）。 */
 function sampleUpstreamModels() {
@@ -145,6 +146,38 @@ test('forwards chat completions body, auth header and streams SSE response via h
   assert.equal(sentBody.reasoning_effort, 'high')
   assert.ok(String(res.body).includes('data: [DONE]'))
   assert.ok(String(res.body).includes('"你"') && String(res.body).includes('"好"'))
+})
+
+test('streams oversized inline request body via network.start without corruption or 1MB limit failure', async () => {
+  /** @type {any[]} */
+  const captured = []
+  const plugin = loadPlugin(root, {
+    fetch: (req) => {
+      if (req.url.endsWith('/models')) {
+        return { status: 200, body: JSON.stringify(sampleUpstreamModels()) }
+      }
+      captured.push(req)
+      return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: true }) }
+    },
+  })
+  await waitFor(() => plugin.providers.size === 1, 'provider registration')
+
+  // 超过 1MB 且含多字节中文与代理对 emoji，覆盖 TEXT_PART_CHARS 边界切分不拆字符
+  const bigContent = ('长上下文数据段_' + '中文'.repeat(80) + '🚀🧠').repeat(6000)
+  const payload = JSON.stringify({ model: 'gpt-6.2-sol', stream: true, messages: [{ role: 'user', content: bigContent }] })
+  assert.ok(payload.length > INLINE_THRESHOLD_FOR_TEST, 'payload must exceed inline open threshold')
+
+  const res = await plugin.request(LISTENER_NAME, {
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { Authorization: 'Bearer secret-token', 'Content-Type': 'application/json' },
+    body: payload,
+  })
+  assert.equal(res.status, 200)
+  assert.equal(captured.length, 1)
+  const receivedRaw = typeof captured[0].body === 'string' ? captured[0].body : String(captured[0].raw)
+  assert.equal(receivedRaw.length, payload.length)
+  assert.equal(JSON.parse(receivedRaw).messages[0].content, bigContent)
 })
 
 test('does not re-register provider on redundant settings change (preserves synced reasoningLevels)', async () => {

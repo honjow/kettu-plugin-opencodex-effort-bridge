@@ -19,6 +19,10 @@ const ALLOWED_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max']
 const MAX_MODEL_LIST_CHARS = 8 * 1024 * 1024
 const HEADERS_TIMEOUT_MS = 30000
 const STREAM_HEADERS_TIMEOUT_MS = 300000
+// network.open 的内联 body 上限约 1MB；内联文本超过约 700K 字符时也走 network.start 分块写入，杜绝 1MB 边界报错。
+const INLINE_OPEN_MAX_CHARS = 700 * 1024
+// network.write 单次限制 512KB 字节。UTF-8 下中文最坏 3 字节/UTF-16 码元，150K 码元最多约 450KB，安全不超限。
+const TEXT_PART_CHARS = 150 * 1024
 // Kettu 对本地供应商的健康检查超时仅 5 秒，且超时一律误标为「未运行」(errorKind: not_running)。
 // OpenCodex 冷缓存拉取模型目录常需 5 秒以上，因此 /models 必须走内存缓存秒回 + 后台异步刷新。
 const MODELS_CACHE_TTL_MS = 20 * 1000
@@ -253,6 +257,86 @@ function jsonAnswer(status, payload) {
 }
 
 /**
+ * 把内联字符串按 UTF-16 安全边界分片写入流式请求（不拆散代理对 emoji）。
+ * @param {string} targetHandle
+ * @param {string} text
+ */
+async function writeTextParts(targetHandle, text) {
+  let offset = 0
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + TEXT_PART_CHARS)
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1)
+      if (code >= 0xd800 && code <= 0xdbff) end--
+    }
+    await kettu.call('network.write', targetHandle, text.slice(offset, end), { encoding: 'text' })
+    offset = end
+  }
+}
+
+/**
+ * 把监听器传入的 bodyHandle 循环读取并原样泵入上游请求。
+ * 注意：bodyHandle 只能用 network.read 读，绝不能直接作为 network.open 的 { handle } 传入
+ * （network.open 的 { handle } 只认 network.download 下载文件句柄，否则报 file handle is unknown）。
+ * 用 base64 模式读一块写一块，各块独立编解码，天然避开跨块字节对齐与 UTF-8 截断问题。
+ * @param {string} sourceHandle
+ * @param {string} targetHandle
+ */
+async function pumpBodyHandle(sourceHandle, targetHandle) {
+  for (;;) {
+    const part = await kettu.call('network.read', sourceHandle, { encoding: 'base64' })
+    if (part && part.data) {
+      await kettu.call('network.write', targetHandle, part.data, { encoding: 'base64' })
+    }
+    if (!part || part.done) break
+  }
+}
+
+/**
+ * 转发带请求体的上游请求并返回 OpenedResponse（其 handle 交给 Kettu 宿主直接管道回客户端，不占用脚本内存）。
+ * @param {string} url
+ * @param {string} method
+ * @param {Record<string, string>} headers
+ * @param {import('@kettuai/plugin-api').ListenerRequest} event
+ * @returns {Promise<import('@kettuai/plugin-api').OpenedResponse>}
+ */
+async function openUpstreamWithBody(url, method, headers, event) {
+  const inlineText = typeof event.body === 'string' && event.body.length > 0 ? event.body : null
+  const inlineBase64 = !inlineText && event.encoding === 'base64' && typeof event.body === 'string' ? event.body : null
+
+  if (!event.bodyHandle && (inlineText === null || inlineText.length <= INLINE_OPEN_MAX_CHARS)) {
+    /** @type {import('@kettuai/plugin-api').RequestBody | undefined} */
+    let body
+    if (inlineText !== null) body = inlineText
+    else if (inlineBase64 !== null) body = { base64: inlineBase64 }
+    return kettu.call('network.open', url, {
+      method: method,
+      headers: headers,
+      ...(body !== undefined ? { body: body } : {}),
+      timeoutMs: STREAM_HEADERS_TIMEOUT_MS,
+    })
+  }
+
+  // 大 body（监听器 bodyHandle）或超长内联 body：network.start + network.write + network.finish 流式发送
+  const started = await kettu.call('network.start', url, { method: method, headers: headers })
+  const reqHandle = started.handle
+  try {
+    if (event.bodyHandle) {
+      await pumpBodyHandle(event.bodyHandle, reqHandle)
+    } else if (inlineText !== null) {
+      await writeTextParts(reqHandle, inlineText)
+    }
+    const res = await kettu.call('network.finish', reqHandle, { timeoutMs: STREAM_HEADERS_TIMEOUT_MS })
+    if (!res) throw new Error('上游流式请求结束但未返回响应')
+    return res
+  } catch (err) {
+    await kettu.call('network.close', reqHandle).catch(() => {})
+    if (event.bodyHandle) await kettu.call('network.close', event.bodyHandle).catch(() => {})
+    throw err
+  }
+}
+
+/**
  * 拉取上游模型列表文本。
  * @param {string} upstreamBase
  */
@@ -333,19 +417,15 @@ async function onListenerRequest(event) {
     }
   }
 
-  /** @type {import('@kettuai/plugin-api').RequestBody | undefined} */
-  let body
   if (event.method !== 'GET' && event.method !== 'HEAD') {
-    if (event.bodyHandle) body = { handle: event.bodyHandle }
-    else if (typeof event.body === 'string' && event.body.length > 0) {
-      body = event.encoding === 'base64' ? { base64: event.body } : event.body
-    }
+    const res = await openUpstreamWithBody(url, event.method, headers, event)
+    const ctype = res.headers['content-type'] || 'application/json'
+    return { status: res.status, headers: { 'content-type': ctype }, body: { handle: res.handle } }
   }
 
   const res = await kettu.call('network.open', url, {
     method: event.method,
     headers: headers,
-    ...(body !== undefined ? { body: body } : {}),
     timeoutMs: STREAM_HEADERS_TIMEOUT_MS,
   })
   // 流式正文交给 Kettu 宿主直接管道传输（不经脚本内存，无 2 秒脚本时限限制）
